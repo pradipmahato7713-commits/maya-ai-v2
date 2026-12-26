@@ -109,7 +109,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 isListening = isListening.value,
                 status = statusText.value,
                 response = responseText.value,
-                voiceLanguage = preferredSpeechLocale.displayLanguage(Locale.ENGLISH),
+                voiceLanguage = preferredSpeechLocale.getDisplayLanguage(Locale.ENGLISH),
                 onOrbClick = { checkPermissionAndListen() },
                 onLanguageClick = { toggleSpeechLanguage() }
             )
