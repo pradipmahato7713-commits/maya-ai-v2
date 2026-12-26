@@ -1,6 +1,7 @@
 package com.maya.ai.v2
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -30,17 +31,32 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
-import java.util.*
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+
+enum class SpeechLanguage(val tag: String, val label: String) {
+    ENGLISH("en-IN", "English"),
+    HINDI("hi-IN", "हिंदी")
+}
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     private lateinit var speechRecognizer: SpeechRecognizer
     private lateinit var tts: TextToSpeech
+    private val aiExecutor = Executors.newSingleThreadExecutor()
 
     private var statusText = mutableStateOf("Tap orb to speak")
     private var responseText = mutableStateOf("Hi, I am Maya AI")
     private var isListening = mutableStateOf(false)
+    private var selectedLanguage = mutableStateOf(SpeechLanguage.ENGLISH)
 
     private val requestPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
@@ -94,8 +110,21 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 isListening = isListening.value,
                 status = statusText.value,
                 response = responseText.value,
+                language = selectedLanguage.value,
+                onLanguageToggle = { toggleLanguage() },
                 onOrbClick = { checkPermissionAndListen() }
             )
+        }
+    }
+
+    private fun toggleLanguage() {
+        selectedLanguage.value = if (selectedLanguage.value == SpeechLanguage.ENGLISH) {
+            SpeechLanguage.HINDI
+        } else {
+            SpeechLanguage.ENGLISH
+        }
+        if (::tts.isInitialized) {
+            tts.language = Locale.forLanguageTag(selectedLanguage.value.tag)
         }
     }
 
@@ -112,16 +141,41 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private fun startListening() {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, selectedLanguage.value.tag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, selectedLanguage.value.tag)
         }
         speechRecognizer.startListening(intent)
     }
 
     private fun handleCommand(rawCommand: String) {
-        val cmd = rawCommand.lowercase(Locale.getDefault())
-        responseText.value = "You: $rawCommand"
+        val cmd = rawCommand.lowercase(Locale.ROOT).trim()
+
+        val namedWhatsAppMessage = Regex(
+            "^send whatsapp message to (.+?) saying (.+)$",
+            RegexOption.IGNORE_CASE
+        ).matchEntire(rawCommand.trim())
+        val numberWhatsAppMessage = Regex(
+            "^whatsapp\\s+(\\+?\\d{6,15})\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        ).matchEntire(cmd)
+        val callCommand = Regex("^call\\s+(.+)$", RegexOption.IGNORE_CASE).matchEntire(cmd)
 
         when {
+            namedWhatsAppMessage != null -> {
+                openWhatsAppShare(
+                    namedWhatsAppMessage.groupValues[1].trim(),
+                    namedWhatsAppMessage.groupValues[2].trim()
+                )
+            }
+            numberWhatsAppMessage != null -> {
+                openWhatsAppChat(
+                    numberWhatsAppMessage.groupValues[1],
+                    numberWhatsAppMessage.groupValues[2].trim()
+                )
+            }
+            callCommand != null -> {
+                dialNumber(callCommand.groupValues[1])
+            }
             cmd.contains("youtube") -> {
                 speak("Opening YouTube")
                 openApp("com.google.android.youtube", "https://www.youtube.com")
@@ -136,8 +190,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             }
             cmd.contains("google") -> {
                 speak("Opening Google")
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com"))
-                startActivity(intent)
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com")))
             }
             cmd.contains("time") -> {
                 val time = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date())
@@ -146,17 +199,130 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 speak(reply)
             }
             cmd.contains("search") -> {
-                val query = cmd.replace("search", "").trim()
+                val query = cmd.replaceFirst(Regex("\\bsearch\\b"), "").trim()
                 speak("Searching for $query")
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=${Uri.encode(query)}"))
+                val intent = Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://www.google.com/search?q=${Uri.encode(query)}")
+                )
                 startActivity(intent)
             }
-            else -> {
-                val reply = "You said: $rawCommand"
+            else -> askGemini(rawCommand)
+        }
+    }
+
+    private fun openWhatsAppChat(phoneNumber: String, message: String) {
+        val digits = phoneNumber.filter(Char::isDigit)
+        if (digits.length !in 6..15) {
+            respond("That WhatsApp number doesn't look valid.")
+            return
+        }
+        val uri = Uri.parse("https://wa.me/$digits?text=${Uri.encode(message)}")
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, uri))
+            statusText.value = "Opening WhatsApp..."
+        } catch (_: ActivityNotFoundException) {
+            respond("No app is available to open this WhatsApp message.")
+        }
+    }
+
+    private fun openWhatsAppShare(name: String, message: String) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            setPackage("com.whatsapp")
+            putExtra(Intent.EXTRA_TEXT, message)
+        }
+        try {
+            startActivity(intent)
+            statusText.value = "Choose $name in WhatsApp"
+        } catch (_: ActivityNotFoundException) {
+            respond("WhatsApp isn't installed. Install it to send a message to $name.")
+        }
+    }
+
+    private fun dialNumber(rawNumber: String) {
+        val number = rawNumber.filter { it.isDigit() || it == '+' }
+        if (number.isEmpty() || number.count(Char::isDigit) < 3) {
+            respond("That phone number doesn't look valid.")
+            return
+        }
+        startActivity(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", number, null)))
+    }
+
+    private fun askGemini(question: String) {
+        val apiKey = BuildConfig.GEMINI_API_KEY
+        if (apiKey.isBlank()) {
+            respond("Gemini isn't configured yet. Add the GEMINI_API_KEY build secret.")
+            return
+        }
+
+        responseText.value = question
+        statusText.value = "Thinking..."
+        aiExecutor.execute {
+            val reply = try {
+                requestGemini(question, apiKey)
+            } catch (_: IOException) {
+                "I couldn't reach Gemini just now. Please try again."
+            } catch (_: JSONException) {
+                "Gemini returned an unreadable response. Please try again."
+            }
+            runOnUiThread {
                 responseText.value = reply
+                statusText.value = "Tap orb to speak"
                 speak(reply)
             }
         }
+    }
+
+    private fun requestGemini(question: String, apiKey: String): String {
+        val connection = URL(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        ).openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 15_000
+            connection.readTimeout = 30_000
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            connection.setRequestProperty("x-goog-api-key", apiKey)
+
+            val requestBody = JSONObject()
+                .put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject().put(
+                            "parts",
+                            JSONArray().put(JSONObject().put("text", question))
+                        )
+                    )
+                )
+                .toString()
+            connection.outputStream.use { it.write(requestBody.toByteArray(Charsets.UTF_8)) }
+
+            val statusCode = connection.responseCode
+            if (statusCode !in 200..299) {
+                throw IOException("Gemini returned HTTP $statusCode")
+            }
+            val responseBody = connection.inputStream.bufferedReader().use { it.readText() }
+            val parts = JSONObject(responseBody)
+                .getJSONArray("candidates")
+                .getJSONObject(0)
+                .getJSONObject("content")
+                .getJSONArray("parts")
+            return (0 until parts.length())
+                .mapNotNull { parts.optJSONObject(it)?.optString("text") }
+                .filter(String::isNotBlank)
+                .joinToString("\n")
+                .ifBlank { "Gemini returned an empty response. Please try again." }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun respond(message: String) {
+        responseText.value = message
+        statusText.value = "Tap orb to speak"
+        speak(message)
     }
 
     private fun openApp(packageName: String, fallbackUrl: String) {
@@ -164,8 +330,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         if (launchIntent != null) {
             startActivity(launchIntent)
         } else {
-            val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl))
-            startActivity(webIntent)
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl)))
         }
     }
 
@@ -175,7 +340,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            tts.language = Locale("en", "IN")
+            tts.language = Locale.forLanguageTag(selectedLanguage.value.tag)
         }
     }
 
@@ -183,6 +348,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         super.onDestroy()
         speechRecognizer.destroy()
         tts.shutdown()
+        aiExecutor.shutdownNow()
     }
 }
 
@@ -191,6 +357,8 @@ fun MayaScreen(
     isListening: Boolean,
     status: String,
     response: String,
+    language: SpeechLanguage,
+    onLanguageToggle: () -> Unit,
     onOrbClick: () -> Unit
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "orb")
@@ -212,7 +380,7 @@ fun MayaScreen(
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(32.dp),
+            verticalArrangement = Arrangement.spacedBy(24.dp),
             modifier = Modifier.padding(24.dp)
         ) {
             Text(
@@ -221,6 +389,13 @@ fun MayaScreen(
                 fontSize = 26.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 4.sp
+            )
+
+            Text(
+                text = "${language.label}  •  Tap to change",
+                color = Color(0xFF90CAF9),
+                fontSize = 14.sp,
+                modifier = Modifier.clickable { onLanguageToggle() }
             )
 
             Box(
