@@ -3,6 +3,11 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+def geminiApiKey = project.findProperty('GEMINI_API_KEY') ?:
+        System.getenv('GEMINI_API_KEY') ?: 'YOUR_GEMINI_API_KEY'
+def openAiApiKey = project.findProperty('OPENAI_API_KEY') ?:
+        System.getenv('OPENAI_API_KEY') ?: 'YOUR_OPENAI_API_KEY'
+
 android {
     namespace 'com.maya.ai.v2'
     compileSdk 34
@@ -13,6 +18,8 @@ android {
         targetSdk 34
         versionCode 1
         versionName "1.0"
+        buildConfigField "String", "GEMINI_API_KEY", "\"${geminiApiKey}\""
+        buildConfigField "String", "OPENAI_API_KEY", "\"${openAiApiKey}\""
     }
 
     buildTypes {
@@ -32,6 +39,7 @@ android {
 
     buildFeatures {
         compose true
+        buildConfig true
     }
 
     composeOptions {
