@@ -1,0 +1,2 @@
+-keep class com.maya.ai.data.** { *; }
+-dontwarn org.json.**
